@@ -1,0 +1,1062 @@
+---
+title: <span style="color:white">Ethiopia Health Facility Mapping for Maternal and New Born Health (MNH) Referral Networks</span>
+subtitle: "Facility Distance and Mapping Analysis"
+
+author:
+- name: "Matthew Kuch"
+  email: kuch.matthew@gmail.com
+date: 02/13/2026
+
+title-block-banner: true
+title-block-banner-color: "black"
+
+format: html
+echo: false
+code-fold: false
+code-summary: "Code"
+css: style.css
+toc: true
+toc-location: left
+number-sections: false
+editor: visual
+fig-cap-location: margin
+---
+
+```{r setup}
+#| include: false
+
+if (!require("pacman")) install.packages("pacman")
+pacman::p_load(
+  readxl, dplyr, stringr, sf, ggplot2, leaflet,
+  geosphere, htmltools, scales, tidyr, knitr, openxlsx
+)
+
+# Theme colors
+clr_teal    <- "#69b3a2"
+clr_gh      <- "#d73027"   # General Hospital - red
+clr_ph      <- "#fc8d59"   # Primary Hospital - orange
+clr_hc      <- "#3182bd"   # Health Center - blue
+
+clr_tier1   <- "#d73027"   # Critical (>200 km)
+clr_tier2   <- "#fc8d59"   # Priority (50-200 km)
+clr_tier3   <- "#fee08b"   # Standard (20-50 km)
+clr_tier4   <- "#1a9850"   # Proximate (<20 km)
+```
+
+```{r load-data}
+#| include: false
+
+# ── Read facility data ──
+hf_raw <- read_excel("data/geocoordinates of the 25 HFs.xlsx", skip = 1)
+
+# Clean column names
+names(hf_raw) <- c("sr_no", "region", "zone", "woreda", "facility_name", "latitude", "longitude")
+
+# Parse facility type from name (use \\s+ to handle multiple spaces)
+hf <- hf_raw |>
+  mutate(
+    facility_type = case_when(
+      str_detect(facility_name, regex("general\\s+hospital", ignore_case = TRUE)) ~ "General Hospital",
+      str_detect(facility_name, regex("primary\\s+hospital", ignore_case = TRUE)) ~ "Primary Hospital",
+      str_detect(facility_name, regex("health\\s+center", ignore_case = TRUE))    ~ "Health Center",
+      TRUE ~ "Health Center"
+    ),
+    facility_type = factor(facility_type, levels = c("General Hospital", "Primary Hospital", "Health Center")),
+    latitude  = as.numeric(latitude),
+    longitude = as.numeric(longitude)
+  )
+
+# Convert to sf
+hf_sf <- st_as_sf(hf, coords = c("longitude", "latitude"), crs = 4326)
+hf_sf$latitude  <- hf$latitude
+hf_sf$longitude <- hf$longitude
+
+# ── Read shapefiles ──
+admin1 <- st_read("data/eth_admin_boundaries.shp/eth_admin1.shp", quiet = TRUE)
+
+# ── Facility counts ──
+n_total   <- nrow(hf)
+n_gh      <- sum(hf$facility_type == "General Hospital")
+n_ph      <- sum(hf$facility_type == "Primary Hospital")
+n_hc      <- sum(hf$facility_type == "Health Center")
+n_regions <- n_distinct(hf$region)
+```
+
+```{r distance-calcs}
+#| include: false
+
+# ── Pairwise distance matrix (meters → km) ──
+dist_matrix_m <- st_distance(hf_sf)
+dist_matrix_km <- units::drop_units(as.matrix(dist_matrix_m)) / 1000
+rownames(dist_matrix_km) <- hf$facility_name
+colnames(dist_matrix_km) <- hf$facility_name
+
+# ── Identify hospitals (hubs) and health centers (spokes) ──
+hospitals <- hf |> filter(facility_type != "Health Center")
+health_centers <- hf |> filter(facility_type == "Health Center")
+
+hosp_idx <- which(hf$facility_type != "Health Center")
+hc_idx   <- which(hf$facility_type == "Health Center")
+
+# ── For each HC, find nearest hospital ──
+referral_links <- health_centers |>
+  mutate(
+    nearest_hosp_idx = sapply(seq_len(n()), function(i) {
+      dists <- dist_matrix_km[hc_idx[i], hosp_idx]
+      hosp_idx[which.min(dists)]
+    }),
+    nearest_hosp_name = hf$facility_name[nearest_hosp_idx],
+    nearest_hosp_type = as.character(hf$facility_type[nearest_hosp_idx]),
+    nearest_hosp_lat  = hf$latitude[nearest_hosp_idx],
+    nearest_hosp_lon  = hf$longitude[nearest_hosp_idx],
+    distance_km       = sapply(seq_len(n()), function(i) {
+      dist_matrix_km[hc_idx[i], nearest_hosp_idx[i]]
+    }),
+    distance_km = round(distance_km, 1)
+  )
+
+# ── Tier classification ──
+referral_links <- referral_links |>
+  mutate(
+    tier = case_when(
+      distance_km > 200  ~ "Tier 1 - Critical",
+      distance_km > 50   ~ "Tier 2 - Priority",
+      distance_km > 20   ~ "Tier 3 - Standard",
+      TRUE               ~ "Tier 4 - Proximate"
+    ),
+    tier = factor(tier, levels = c("Tier 1 - Critical", "Tier 2 - Priority",
+                                    "Tier 3 - Standard", "Tier 4 - Proximate"))
+  )
+
+# ── Also compute nearest hospital for each hospital (inter-hospital distances) ──
+hosp_links <- hospitals |>
+  mutate(
+    nearest_hosp_idx = sapply(seq_len(n()), function(i) {
+      dists <- dist_matrix_km[hosp_idx[i], hosp_idx]
+      dists[i] <- Inf
+      hosp_idx[which.min(dists)]
+    }),
+    nearest_hosp_name = hf$facility_name[nearest_hosp_idx],
+    distance_km = sapply(seq_len(n()), function(i) {
+      dist_matrix_km[hosp_idx[i], nearest_hosp_idx[i]]
+    }),
+    distance_km = round(distance_km, 1)
+  )
+
+# ── Summary stats ──
+median_dist   <- round(median(referral_links$distance_km), 1)
+mean_dist     <- round(mean(referral_links$distance_km), 1)
+max_dist      <- round(max(referral_links$distance_km), 1)
+min_dist      <- round(min(referral_links$distance_km), 1)
+max_dist_name <- referral_links$facility_name[which.max(referral_links$distance_km)]
+min_dist_name <- referral_links$facility_name[which.min(referral_links$distance_km)]
+
+# ── Consolidation candidates: facility pairs within 20 km ──
+consolidation <- which(dist_matrix_km < 20 & dist_matrix_km > 0, arr.ind = TRUE)
+consolidation <- consolidation[consolidation[,1] < consolidation[,2], , drop = FALSE]
+consolidation_df <- data.frame(
+  Facility_1 = hf$facility_name[consolidation[,1]],
+  Type_1     = as.character(hf$facility_type[consolidation[,1]]),
+  Facility_2 = hf$facility_name[consolidation[,2]],
+  Type_2     = as.character(hf$facility_type[consolidation[,2]]),
+  Distance_km = round(dist_matrix_km[consolidation], 1)
+) |>
+  arrange(Distance_km)
+
+# ── Region coverage ──
+region_counts <- hf |> count(region, name = "facility_count") |> arrange(facility_count)
+```
+
+```{r export-excel}
+#| include: false
+
+# ═══════════════════════════════════════════════════════════════════════
+#  EXPORT v4: Formula-linked workbook — all analysis sheets derive from
+#  Facility Data via Excel formulas (writeFormula). Distance Matrix (R)
+#  preserved as authoritative reference; Haversine sheet uses Excel
+#  formulas referencing Facility Data coordinates. Downstream sheets
+#  (Referral Analysis, Executive Summary, etc.) all formula-linked.
+# ═══════════════════════════════════════════════════════════════════════
+
+wb <- createWorkbook()
+
+col_letter <- function(n) {
+  result <- ""
+  while (n > 0) {
+    remainder <- (n - 1) %% 26
+    result <- paste0(LETTERS[remainder + 1], result)
+    n <- (n - 1) %/% 26
+  }
+  result
+}
+
+# ── Sort: GH → PH → HC ──
+hf_sorted <- hf |>
+  arrange(
+    factor(facility_type, levels = c("General Hospital", "Primary Hospital", "Health Center")),
+    region, facility_name
+  )
+
+n_fac        <- nrow(hf_sorted)
+n_hosp_total <- sum(hf_sorted$facility_type != "Health Center")
+n_hc_total   <- sum(hf_sorted$facility_type == "Health Center")
+
+# Compute distances in sorted order
+hf_sorted_sf <- st_as_sf(hf_sorted, coords = c("longitude", "latitude"), crs = 4326)
+sorted_dist_km <- round(units::drop_units(as.matrix(st_distance(hf_sorted_sf))) / 1000, 1)
+
+# Compute Haversine in R (for second DM sheet cross-check)
+haversine_km <- matrix(0, nrow = n_fac, ncol = n_fac)
+for (i in 1:n_fac) {
+  for (j in 1:n_fac) {
+    if (i != j) {
+      lat1 <- hf_sorted$latitude[i] * pi / 180
+      lat2 <- hf_sorted$latitude[j] * pi / 180
+      lon1 <- hf_sorted$longitude[i] * pi / 180
+      lon2 <- hf_sorted$longitude[j] * pi / 180
+      haversine_km[i, j] <- round(
+        acos(min(1, sin(lat1)*sin(lat2) + cos(lat1)*cos(lat2)*cos(lon2 - lon1))) * 6371, 1
+      )
+    }
+  }
+}
+
+hosp_idx_s <- which(hf_sorted$facility_type != "Health Center")
+hc_idx_s   <- which(hf_sorted$facility_type == "Health Center")
+
+# Referral links
+ref_data <- lapply(hc_idx_s, function(hi) {
+  dists <- sorted_dist_km[hi, hosp_idx_s]
+  nearest_pos <- which.min(dists)
+  nearest_idx <- hosp_idx_s[nearest_pos]
+  d <- dists[nearest_pos]
+  tier <- if (d > 200) "Tier 1 - Critical" else
+          if (d > 50)  "Tier 2 - Priority" else
+          if (d > 20)  "Tier 3 - Standard" else
+                       "Tier 4 - Proximate"
+  data.frame(
+    hc_name = hf_sorted$facility_name[hi], region = hf_sorted$region[hi],
+    zone = hf_sorted$zone[hi],
+    woreda = ifelse(is.na(hf_sorted$woreda[hi]), "", hf_sorted$woreda[hi]),
+    distance_km = d, nearest_hosp = hf_sorted$facility_name[nearest_idx],
+    hosp_type = as.character(hf_sorted$facility_type[nearest_idx]),
+    tier = tier, stringsAsFactors = FALSE
+  )
+}) |> bind_rows()
+
+tier_counts <- c(
+  sum(ref_data$tier == "Tier 1 - Critical"),
+  sum(ref_data$tier == "Tier 2 - Priority"),
+  sum(ref_data$tier == "Tier 3 - Standard"),
+  sum(ref_data$tier == "Tier 4 - Proximate")
+)
+consol_count <- sum(sorted_dist_km[lower.tri(sorted_dist_km)] > 0 &
+                    sorted_dist_km[lower.tri(sorted_dist_km)] < 20)
+
+# Layout
+fd_r1 <- 5; dm_r1 <- 5; dm_c1 <- 2; ra_r1 <- 5
+
+# Formula reference ranges (for v4 linked formulas)
+last_fd_row      <- fd_r1 + n_fac - 1
+last_hosp_fd_row <- fd_r1 + n_hosp_total - 1
+last_dm_row      <- dm_r1 + n_fac - 1
+last_dm_col      <- col_letter(dm_c1 + n_fac - 1)
+last_hosp_col    <- col_letter(dm_c1 + n_hosp_total - 1)
+last_ra_row      <- ra_r1 + n_hc_total - 1
+
+# ── Styles (reusable) ──
+sty_title <- createStyle(fontSize = 14, fontColour = "#FFFFFF", fgFill = "#2C3E50",
+  halign = "left", valign = "center", textDecoration = "bold")
+sty_sub <- createStyle(fontSize = 11, fontColour = "#2C3E50",
+  textDecoration = "italic", border = "bottom", borderColour = "#BDC3C7")
+sty_hdr <- createStyle(fontSize = 11, fontColour = "#FFFFFF", fgFill = "#69b3a2",
+  halign = "center", valign = "center", textDecoration = "bold",
+  border = "TopBottomLeftRight", borderColour = "#FFFFFF", wrapText = TRUE)
+sty_hdr_dk <- createStyle(fontSize = 11, fontColour = "#FFFFFF", fgFill = "#2C3E50",
+  halign = "center", valign = "center", textDecoration = "bold",
+  border = "TopBottomLeftRight", borderColour = "#FFFFFF", wrapText = TRUE)
+sty_body <- createStyle(fontSize = 10, halign = "left", valign = "center",
+  border = "TopBottomLeftRight", borderColour = "#ECF0F1")
+sty_num <- createStyle(fontSize = 10, halign = "center", numFmt = "0.0",
+  border = "TopBottomLeftRight", borderColour = "#ECF0F1")
+sty_sec <- createStyle(fontSize = 12, fontColour = "#2C3E50",
+  textDecoration = "bold", border = "bottom", borderColour = "#69b3a2")
+sty_lbl <- createStyle(fontSize = 10, fontColour = "#7F8C8D", halign = "right", indent = 1)
+sty_val <- createStyle(fontSize = 12, fontColour = "#2C3E50", halign = "left",
+  textDecoration = "bold")
+sty_val_n <- createStyle(fontSize = 12, fontColour = "#2C3E50", halign = "left",
+  textDecoration = "bold", numFmt = "0.0")
+
+# Tier styles for direct application
+mk_tier_sty <- function(bg, fg) createStyle(fgFill = bg, fontColour = fg,
+  halign = "center", textDecoration = "bold", fontSize = 10,
+  border = "TopBottomLeftRight", borderColour = "#ECF0F1")
+sty_t1 <- mk_tier_sty("#FADBD8", "#922B21")
+sty_t2 <- mk_tier_sty("#FDEBD0", "#AF601A")
+sty_t3 <- mk_tier_sty("#FEF9E7", "#7D6608")
+sty_t4 <- mk_tier_sty("#D5F5E3", "#1E8449")
+tier_style_map <- list(
+  "Tier 1 - Critical" = sty_t1, "Tier 2 - Priority" = sty_t2,
+  "Tier 3 - Standard" = sty_t3, "Tier 4 - Proximate" = sty_t4
+)
+
+# Facility type styles
+sty_gh <- createStyle(fgFill = "#FADBD8", fontColour = "#922B21", halign = "left",
+  textDecoration = "bold", border = "TopBottomLeftRight", borderColour = "#ECF0F1")
+sty_ph <- createStyle(fgFill = "#FDEBD0", fontColour = "#AF601A", halign = "left",
+  textDecoration = "bold", border = "TopBottomLeftRight", borderColour = "#ECF0F1")
+sty_hc_type <- createStyle(fgFill = "#D6EAF8", fontColour = "#1B4F72", halign = "left",
+  border = "TopBottomLeftRight", borderColour = "#ECF0F1")
+type_style_map <- list(
+  "General Hospital" = sty_gh, "Primary Hospital" = sty_ph, "Health Center" = sty_hc_type
+)
+
+# Helper to write sheet title + subtitle
+write_title <- function(wb, sh, title, subtitle, ncols) {
+  writeData(wb, sh, title, startRow = 1, startCol = 1)
+  addStyle(wb, sh, sty_title, rows = 1, cols = 1:ncols); mergeCells(wb, sh, 1:ncols, 1)
+  writeData(wb, sh, subtitle, startRow = 2, startCol = 1)
+  addStyle(wb, sh, sty_sub, rows = 2, cols = 1:ncols); mergeCells(wb, sh, 1:ncols, 2)
+}
+
+# Helper to write header row
+write_headers <- function(wb, sh, headers, row = 4) {
+  for (i in seq_along(headers)) {
+    writeData(wb, sh, headers[i], startRow = row, startCol = i)
+    addStyle(wb, sh, sty_hdr, rows = row, cols = i)
+  }
+}
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 1: Facility Data
+# ═════════════════════════════════════════════════════════════════
+FD <- "Facility Data"
+addWorksheet(wb, FD, gridLines = FALSE, tabColour = "#69b3a2")
+write_title(wb, FD, "Facility Data",
+  "Source coordinates and classification — all analysis derives from this data", 9)
+write_headers(wb, FD,
+  c("No.", "Facility Name", "Facility Type", "Region", "Zone",
+    "Woreda", "Latitude", "Longitude", "Is Hospital"))
+
+for (i in seq_len(n_fac)) {
+  r <- fd_r1 + i - 1; rd <- hf_sorted[i, ]
+  writeData(wb, FD, i,                                startRow = r, startCol = 1)
+  writeData(wb, FD, rd$facility_name,                  startRow = r, startCol = 2)
+  writeData(wb, FD, as.character(rd$facility_type),    startRow = r, startCol = 3)
+  writeData(wb, FD, rd$region,                         startRow = r, startCol = 4)
+  writeData(wb, FD, rd$zone,                           startRow = r, startCol = 5)
+  writeData(wb, FD, ifelse(is.na(rd$woreda), "", rd$woreda), startRow = r, startCol = 6)
+  writeData(wb, FD, rd$latitude,                       startRow = r, startCol = 7)
+  writeData(wb, FD, rd$longitude,                      startRow = r, startCol = 8)
+  writeData(wb, FD, as.character(rd$facility_type) %in% c("General Hospital", "Primary Hospital"),
+            startRow = r, startCol = 9)
+  addStyle(wb, FD, sty_body, rows = r, cols = 1:9, gridExpand = TRUE)
+  addStyle(wb, FD, type_style_map[[as.character(rd$facility_type)]], rows = r, cols = 3)
+}
+
+setColWidths(wb, FD, cols = 1, widths = 5)
+setColWidths(wb, FD, cols = 2, widths = 38)
+setColWidths(wb, FD, cols = 3, widths = 20)
+setColWidths(wb, FD, cols = 4, widths = 28)
+setColWidths(wb, FD, cols = 5:6, widths = 20)
+setColWidths(wb, FD, cols = 7:8, widths = 14)
+setColWidths(wb, FD, cols = 9, widths = 13)
+freezePane(wb, FD, firstActiveRow = 5, firstActiveCol = 3)
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 2: Distance Matrix — R-computed  (sf::st_distance)
+# ═════════════════════════════════════════════════════════════════
+DM_R <- "Distance Matrix (R)"
+addWorksheet(wb, DM_R, gridLines = FALSE, tabColour = "#2980B9")
+write_title(wb, DM_R, "Pairwise Distance Matrix — R-computed (km)",
+  "Great-circle distances via sf::st_distance() with s2 spherical geometry — the authoritative source", 10)
+
+writeData(wb, DM_R, "Facility", startRow = 4, startCol = 1)
+addStyle(wb, DM_R, sty_hdr_dk, rows = 4, cols = 1)
+for (j in 1:n_fac) {
+  writeData(wb, DM_R, hf_sorted$facility_name[j], startRow = 4, startCol = j + 1)
+  addStyle(wb, DM_R, sty_hdr_dk, rows = 4, cols = j + 1)
+}
+
+sty_dm <- createStyle(fontSize = 9, halign = "center", numFmt = "0.0")
+sty_dm_label <- createStyle(fontSize = 9, textDecoration = "bold")
+for (i in 1:n_fac) {
+  r <- dm_r1 + i - 1
+  writeData(wb, DM_R, hf_sorted$facility_name[i], startRow = r, startCol = 1)
+  addStyle(wb, DM_R, sty_dm_label, rows = r, cols = 1)
+  for (j in 1:n_fac) {
+    writeData(wb, DM_R, sorted_dist_km[i, j], startRow = r, startCol = dm_c1 + j - 1)
+    addStyle(wb, DM_R, sty_dm, rows = r, cols = dm_c1 + j - 1)
+  }
+}
+
+setColWidths(wb, DM_R, cols = 1, widths = 34)
+setColWidths(wb, DM_R, cols = dm_c1:(dm_c1 + n_fac - 1), widths = 10)
+freezePane(wb, DM_R, firstActiveRow = 5, firstActiveCol = 2)
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 3: Distance Matrix — Haversine  (Excel formulas → Facility Data)
+# ═════════════════════════════════════════════════════════════════
+DM_H <- "Distance Matrix (Haversine)"
+addWorksheet(wb, DM_H, gridLines = FALSE, tabColour = "#27AE60")
+write_title(wb, DM_H, "Pairwise Distance Matrix — Haversine Formulas (km)",
+  "Each cell is an Excel formula: ACOS(SIN*SIN+COS*COS*COS)*6371 referencing Facility Data lat/lon", 10)
+
+writeData(wb, DM_H, "Facility", startRow = 4, startCol = 1)
+addStyle(wb, DM_H, sty_hdr_dk, rows = 4, cols = 1)
+for (j in 1:n_fac) {
+  writeFormula(wb, DM_H, sprintf("'Facility Data'!B%d", fd_r1 + j - 1),
+    startRow = 4, startCol = j + 1)
+  addStyle(wb, DM_H, sty_hdr_dk, rows = 4, cols = j + 1)
+}
+
+for (i in 1:n_fac) {
+  r <- dm_r1 + i - 1
+  fd_row_i <- fd_r1 + i - 1
+  writeFormula(wb, DM_H, sprintf("'Facility Data'!B%d", fd_row_i),
+    startRow = r, startCol = 1)
+  addStyle(wb, DM_H, sty_dm_label, rows = r, cols = 1)
+  for (j in 1:n_fac) {
+    c_j <- dm_c1 + j - 1
+    if (i == j) {
+      writeData(wb, DM_H, 0, startRow = r, startCol = c_j)
+    } else {
+      fd_row_j <- fd_r1 + j - 1
+      writeFormula(wb, DM_H, sprintf(
+        "ROUND(ACOS(MIN(1,SIN(RADIANS('Facility Data'!$G$%d))*SIN(RADIANS('Facility Data'!$G$%d))+COS(RADIANS('Facility Data'!$G$%d))*COS(RADIANS('Facility Data'!$G$%d))*COS(RADIANS('Facility Data'!$H$%d-'Facility Data'!$H$%d))))*6371,1)",
+        fd_row_i, fd_row_j, fd_row_i, fd_row_j, fd_row_j, fd_row_i),
+        startRow = r, startCol = c_j)
+    }
+    addStyle(wb, DM_H, sty_dm, rows = r, cols = c_j)
+  }
+}
+
+setColWidths(wb, DM_H, cols = 1, widths = 34)
+setColWidths(wb, DM_H, cols = dm_c1:(dm_c1 + n_fac - 1), widths = 10)
+freezePane(wb, DM_H, firstActiveRow = 5, firstActiveCol = 2)
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 4: Referral Analysis  (formulas → Facility Data + DM Haversine)
+# ═════════════════════════════════════════════════════════════════
+RA <- "Referral Analysis"
+addWorksheet(wb, RA, gridLines = FALSE, tabColour = "#3182bd")
+write_title(wb, RA, "Referral Analysis",
+  "Formula-linked: MIN/INDEX/MATCH on Distance Matrix; tier by IF on distance thresholds", 8)
+write_headers(wb, RA,
+  c("Health Center", "Region", "Zone", "Woreda",
+    "Distance to Nearest Hospital (km)", "Nearest Hospital",
+    "Hospital Type", "Tier Classification"))
+
+for (k in seq_along(hc_idx_s)) {
+  r  <- ra_r1 + k - 1
+  hi <- hc_idx_s[k]
+  fd_row <- fd_r1 + hi - 1
+  dm_row <- dm_r1 + hi - 1
+
+  # Col A-D: facility info from Facility Data
+  writeFormula(wb, RA, sprintf("'Facility Data'!B%d", fd_row), startRow = r, startCol = 1)
+  writeFormula(wb, RA, sprintf("'Facility Data'!D%d", fd_row), startRow = r, startCol = 2)
+  writeFormula(wb, RA, sprintf("'Facility Data'!E%d", fd_row), startRow = r, startCol = 3)
+  writeFormula(wb, RA, sprintf("'Facility Data'!F%d", fd_row), startRow = r, startCol = 4)
+
+  # Col E: MIN distance across hospital columns in Haversine DM
+  writeFormula(wb, RA, sprintf(
+    "MIN('Distance Matrix (Haversine)'!B%d:%s%d)",
+    dm_row, last_hosp_col, dm_row),
+    startRow = r, startCol = 5)
+
+  # Col F: Nearest hospital name via INDEX/MATCH
+  writeFormula(wb, RA, sprintf(
+    "INDEX('Facility Data'!$B$%d:$B$%d,MATCH(E%d,'Distance Matrix (Haversine)'!B%d:%s%d,0))",
+    fd_r1, last_hosp_fd_row, r, dm_row, last_hosp_col, dm_row),
+    startRow = r, startCol = 6)
+
+  # Col G: Hospital type via INDEX/MATCH
+  writeFormula(wb, RA, sprintf(
+    "INDEX('Facility Data'!$C$%d:$C$%d,MATCH(E%d,'Distance Matrix (Haversine)'!B%d:%s%d,0))",
+    fd_r1, last_hosp_fd_row, r, dm_row, last_hosp_col, dm_row),
+    startRow = r, startCol = 7)
+
+  # Col H: Tier classification via nested IF
+  writeFormula(wb, RA, sprintf(
+    "IF(E%d>200,\"Tier 1 - Critical\",IF(E%d>50,\"Tier 2 - Priority\",IF(E%d>20,\"Tier 3 - Standard\",\"Tier 4 - Proximate\")))",
+    r, r, r),
+    startRow = r, startCol = 8)
+
+  addStyle(wb, RA, sty_body, rows = r, cols = c(1:4, 6:7), gridExpand = TRUE)
+  addStyle(wb, RA, sty_num,  rows = r, cols = 5)
+  # Tier styling applied from R-computed tier (matches formula output)
+  addStyle(wb, RA, tier_style_map[[ref_data$tier[k]]], rows = r, cols = 8)
+}
+
+setColWidths(wb, RA, cols = 1, widths = 32)
+setColWidths(wb, RA, cols = 2, widths = 28)
+setColWidths(wb, RA, cols = 3:4, widths = 20)
+setColWidths(wb, RA, cols = 5, widths = 18)
+setColWidths(wb, RA, cols = 6, widths = 38)
+setColWidths(wb, RA, cols = 7, widths = 20)
+setColWidths(wb, RA, cols = 8, widths = 22)
+freezePane(wb, RA, firstActiveRow = 5, firstActiveCol = 2)
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 5: Executive Summary  (formulas → Facility Data + Referral Analysis)
+# ═════════════════════════════════════════════════════════════════
+ES <- "Executive Summary"
+addWorksheet(wb, ES, gridLines = FALSE, tabColour = "#2C3E50")
+
+writeData(wb, ES, "Ethiopia MNH Referral Network Analysis", startRow = 1, startCol = 1)
+addStyle(wb, ES, createStyle(fontSize = 18, fontColour = "#2C3E50",
+  textDecoration = "bold"), rows = 1, cols = 1)
+mergeCells(wb, ES, 1:3, 1)
+writeData(wb, ES, "Facility Distance and Mapping Analysis  |  Beginnings Fund",
+  startRow = 2, startCol = 1)
+addStyle(wb, ES, createStyle(fontSize = 11, fontColour = "#7F8C8D",
+  textDecoration = "italic"), rows = 2, cols = 1)
+mergeCells(wb, ES, 1:3, 2)
+writeData(wb, ES, paste0("Prepared: ", format(Sys.Date(), "%B %d, %Y")),
+  startRow = 3, startCol = 1)
+addStyle(wb, ES, createStyle(fontSize = 10, fontColour = "#95A5A6"), rows = 3, cols = 1)
+
+# Facility overview (formulas referencing Facility Data)
+writeData(wb, ES, "FACILITY OVERVIEW", startRow = 5, startCol = 1)
+addStyle(wb, ES, sty_sec, rows = 5, cols = 1:2)
+
+ov_labels <- c("Total Facilities", "General Hospitals", "Primary Hospitals",
+               "Health Centers", "Regions Covered")
+ov_formulas <- c(
+  sprintf("COUNTA('Facility Data'!B%d:B%d)", fd_r1, last_fd_row),
+  sprintf("COUNTIF('Facility Data'!C%d:C%d,\"General Hospital\")", fd_r1, last_fd_row),
+  sprintf("COUNTIF('Facility Data'!C%d:C%d,\"Primary Hospital\")", fd_r1, last_fd_row),
+  sprintf("COUNTIF('Facility Data'!C%d:C%d,\"Health Center\")", fd_r1, last_fd_row),
+  sprintf("SUMPRODUCT(1/COUNTIF('Facility Data'!D%d:D%d,'Facility Data'!D%d:D%d))", fd_r1, last_fd_row, fd_r1, last_fd_row)
+)
+for (i in seq_along(ov_labels)) {
+  writeData(wb, ES, ov_labels[i], startRow = 5 + i, startCol = 1)
+  writeFormula(wb, ES, ov_formulas[i], startRow = 5 + i, startCol = 2)
+  addStyle(wb, ES, sty_lbl, rows = 5 + i, cols = 1)
+  addStyle(wb, ES, sty_val, rows = 5 + i, cols = 2)
+}
+
+# Distance analysis (formulas referencing Referral Analysis)
+writeData(wb, ES, "DISTANCE ANALYSIS", startRow = 12, startCol = 1)
+addStyle(wb, ES, sty_sec, rows = 12, cols = 1:2)
+
+d_labels <- c("Median HC-to-Hospital Distance (km)", "Mean HC-to-Hospital Distance (km)",
+              "Maximum Distance (km)", "Minimum Distance (km)",
+              "Most Isolated Facility", "Closest Facility to Hospital")
+d_formulas <- c(
+  sprintf("ROUND(MEDIAN('Referral Analysis'!E%d:E%d),1)", ra_r1, last_ra_row),
+  sprintf("ROUND(AVERAGE('Referral Analysis'!E%d:E%d),1)", ra_r1, last_ra_row),
+  sprintf("ROUND(MAX('Referral Analysis'!E%d:E%d),1)", ra_r1, last_ra_row),
+  sprintf("ROUND(MIN('Referral Analysis'!E%d:E%d),1)", ra_r1, last_ra_row),
+  sprintf("INDEX('Referral Analysis'!A%d:A%d,MATCH(MAX('Referral Analysis'!E%d:E%d),'Referral Analysis'!E%d:E%d,0))",
+    ra_r1, last_ra_row, ra_r1, last_ra_row, ra_r1, last_ra_row),
+  sprintf("INDEX('Referral Analysis'!A%d:A%d,MATCH(MIN('Referral Analysis'!E%d:E%d),'Referral Analysis'!E%d:E%d,0))",
+    ra_r1, last_ra_row, ra_r1, last_ra_row, ra_r1, last_ra_row)
+)
+for (i in seq_along(d_labels)) {
+  writeData(wb, ES, d_labels[i],  startRow = 12 + i, startCol = 1)
+  writeFormula(wb, ES, d_formulas[i], startRow = 12 + i, startCol = 2)
+  addStyle(wb, ES, sty_lbl, rows = 12 + i, cols = 1)
+  addStyle(wb, ES, if (i <= 4) sty_val_n else sty_val, rows = 12 + i, cols = 2)
+}
+
+# Tier classification (COUNTIF on Referral Analysis tier column)
+writeData(wb, ES, "TIER CLASSIFICATION", startRow = 20, startCol = 1)
+addStyle(wb, ES, sty_sec, rows = 20, cols = 1:2)
+
+t_labels <- c("Tier 1 - Critical (>200 km)", "Tier 2 - Priority (50-200 km)",
+              "Tier 3 - Standard (20-50 km)", "Tier 4 - Proximate (<20 km)")
+t_tiers  <- c("Tier 1 - Critical", "Tier 2 - Priority",
+              "Tier 3 - Standard", "Tier 4 - Proximate")
+t_styles <- list(sty_t1, sty_t2, sty_t3, sty_t4)
+for (i in 1:4) {
+  writeData(wb, ES, t_labels[i], startRow = 20 + i, startCol = 1)
+  writeFormula(wb, ES, sprintf("COUNTIF('Referral Analysis'!H%d:H%d,\"%s\")",
+    ra_r1, last_ra_row, t_tiers[i]), startRow = 20 + i, startCol = 2)
+  addStyle(wb, ES, sty_lbl, rows = 20 + i, cols = 1)
+  addStyle(wb, ES, t_styles[[i]], rows = 20 + i, cols = 2)
+}
+
+# Consolidation (SUMPRODUCT on Distance Matrix for pairs < 20 km)
+writeData(wb, ES, "CONSOLIDATION", startRow = 26, startCol = 1)
+addStyle(wb, ES, sty_sec, rows = 26, cols = 1:2)
+writeData(wb, ES, "Candidate Pairs (<20 km)", startRow = 27, startCol = 1)
+writeFormula(wb, ES, sprintf(
+  "SUMPRODUCT(('Distance Matrix (Haversine)'!B%d:%s%d<20)*('Distance Matrix (Haversine)'!B%d:%s%d>0))/2",
+  dm_r1, last_dm_col, last_dm_row, dm_r1, last_dm_col, last_dm_row),
+  startRow = 27, startCol = 2)
+addStyle(wb, ES, sty_lbl, rows = 27, cols = 1)
+addStyle(wb, ES, sty_val, rows = 27, cols = 2)
+
+setColWidths(wb, ES, cols = 1, widths = 42)
+setColWidths(wb, ES, cols = 2, widths = 35)
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 6: Consolidation Analysis  (formulas → Facility Data + DM)
+# ═════════════════════════════════════════════════════════════════
+CA <- "Consolidation Analysis"
+addWorksheet(wb, CA, gridLines = FALSE, tabColour = "#1a9850")
+write_title(wb, CA, "Consolidation Analysis",
+  "Formula-linked: names/types from Facility Data, distances from Distance Matrix", 6)
+write_headers(wb, CA,
+  c("Facility 1", "Type", "Facility 2", "Type", "Distance (km)", "Assessment"))
+
+consol_pairs <- which(sorted_dist_km < 20 & sorted_dist_km > 0, arr.ind = TRUE)
+consol_pairs <- consol_pairs[consol_pairs[,1] < consol_pairs[,2], , drop = FALSE]
+consol_pairs <- consol_pairs[order(sorted_dist_km[consol_pairs]), , drop = FALSE]
+
+ca_row <- 5
+for (p in seq_len(nrow(consol_pairs))) {
+  ci <- consol_pairs[p, 1]; cj <- consol_pairs[p, 2]
+  fd_row_i <- fd_r1 + ci - 1; fd_row_j <- fd_r1 + cj - 1
+  dm_col_j <- col_letter(dm_c1 + cj - 1)
+  dm_row_i <- dm_r1 + ci - 1
+
+  writeFormula(wb, CA, sprintf("'Facility Data'!B%d", fd_row_i), startRow = ca_row, startCol = 1)
+  writeFormula(wb, CA, sprintf("'Facility Data'!C%d", fd_row_i), startRow = ca_row, startCol = 2)
+  writeFormula(wb, CA, sprintf("'Facility Data'!B%d", fd_row_j), startRow = ca_row, startCol = 3)
+  writeFormula(wb, CA, sprintf("'Facility Data'!C%d", fd_row_j), startRow = ca_row, startCol = 4)
+  writeFormula(wb, CA, sprintf("'Distance Matrix (Haversine)'!%s%d", dm_col_j, dm_row_i),
+    startRow = ca_row, startCol = 5)
+  writeData(wb, CA, "Evaluate for resource sharing or consolidation",
+            startRow = ca_row, startCol = 6)
+  addStyle(wb, CA, sty_body, rows = ca_row, cols = c(1:4, 6), gridExpand = TRUE)
+  addStyle(wb, CA, sty_num,  rows = ca_row, cols = 5)
+  ca_row <- ca_row + 1
+}
+if (nrow(consol_pairs) == 0) {
+  writeData(wb, CA, "No facility pairs within 20 km", startRow = 5, startCol = 1)
+}
+
+setColWidths(wb, CA, cols = c(1, 3), widths = 38)
+setColWidths(wb, CA, cols = c(2, 4), widths = 20)
+setColWidths(wb, CA, cols = 5, widths = 16)
+setColWidths(wb, CA, cols = 6, widths = 42)
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 7: Regional Summary  (COUNTIFS formulas → Facility Data)
+# ═════════════════════════════════════════════════════════════════
+RS <- "Regional Summary"
+addWorksheet(wb, RS, gridLines = FALSE, tabColour = "#8E44AD")
+write_title(wb, RS, "Regional Facility Distribution",
+  "Formula-linked: COUNTIFS on Facility Data by region and type", 5)
+write_headers(wb, RS,
+  c("Region", "General Hospitals", "Primary Hospitals", "Health Centers", "Total"))
+
+reg_sum <- hf_sorted |>
+  group_by(region) |>
+  summarise(gh = sum(facility_type == "General Hospital"),
+            ph = sum(facility_type == "Primary Hospital"),
+            hc = sum(facility_type == "Health Center"),
+            total = n(), .groups = "drop") |>
+  arrange(region)
+
+for (i in seq_len(nrow(reg_sum))) {
+  r <- 4 + i
+  writeData(wb, RS, reg_sum$region[i], startRow = r, startCol = 1)
+  writeFormula(wb, RS, sprintf(
+    "COUNTIFS('Facility Data'!$D$%d:$D$%d,A%d,'Facility Data'!$C$%d:$C$%d,\"General Hospital\")",
+    fd_r1, last_fd_row, r, fd_r1, last_fd_row), startRow = r, startCol = 2)
+  writeFormula(wb, RS, sprintf(
+    "COUNTIFS('Facility Data'!$D$%d:$D$%d,A%d,'Facility Data'!$C$%d:$C$%d,\"Primary Hospital\")",
+    fd_r1, last_fd_row, r, fd_r1, last_fd_row), startRow = r, startCol = 3)
+  writeFormula(wb, RS, sprintf(
+    "COUNTIFS('Facility Data'!$D$%d:$D$%d,A%d,'Facility Data'!$C$%d:$C$%d,\"Health Center\")",
+    fd_r1, last_fd_row, r, fd_r1, last_fd_row), startRow = r, startCol = 4)
+  writeFormula(wb, RS, sprintf("SUM(B%d:D%d)", r, r), startRow = r, startCol = 5)
+  addStyle(wb, RS, sty_body, rows = r, cols = 1)
+  addStyle(wb, RS, sty_num,  rows = r, cols = 2:5, gridExpand = TRUE)
+}
+
+# Total row (SUM formulas)
+tr <- 4 + nrow(reg_sum) + 1
+writeData(wb, RS, "TOTAL", startRow = tr, startCol = 1)
+writeFormula(wb, RS, sprintf("SUM(B5:B%d)", tr - 1), startRow = tr, startCol = 2)
+writeFormula(wb, RS, sprintf("SUM(C5:C%d)", tr - 1), startRow = tr, startCol = 3)
+writeFormula(wb, RS, sprintf("SUM(D5:D%d)", tr - 1), startRow = tr, startCol = 4)
+writeFormula(wb, RS, sprintf("SUM(E5:E%d)", tr - 1), startRow = tr, startCol = 5)
+addStyle(wb, RS, createStyle(fontSize = 11, textDecoration = "bold", fgFill = "#2C3E50",
+  fontColour = "#FFFFFF", halign = "center", border = "TopBottomLeftRight"),
+  rows = tr, cols = 1:5, gridExpand = TRUE)
+
+setColWidths(wb, RS, cols = 1, widths = 32)
+setColWidths(wb, RS, cols = 2:5, widths = 20)
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 8: Inter-Hospital Distances  (formulas → Facility Data + DM)
+# ═════════════════════════════════════════════════════════════════
+IH <- "Inter-Hospital Distances"
+addWorksheet(wb, IH, gridLines = FALSE, tabColour = "#D35400")
+write_title(wb, IH, "Inter-Hospital Distance Analysis",
+  "Formula-linked: names/types from Facility Data, distances from Distance Matrix", 5)
+write_headers(wb, IH, c("Hospital 1", "Type", "Hospital 2", "Type", "Distance (km)"))
+
+ih_row <- 5
+for (i in 1:(n_hosp_total - 1)) {
+  for (j in (i + 1):n_hosp_total) {
+    fd_row_i <- fd_r1 + i - 1; fd_row_j <- fd_r1 + j - 1
+    dm_col_j <- col_letter(dm_c1 + j - 1)
+    dm_row_i <- dm_r1 + i - 1
+
+    writeFormula(wb, IH, sprintf("'Facility Data'!B%d", fd_row_i), startRow = ih_row, startCol = 1)
+    writeFormula(wb, IH, sprintf("'Facility Data'!C%d", fd_row_i), startRow = ih_row, startCol = 2)
+    writeFormula(wb, IH, sprintf("'Facility Data'!B%d", fd_row_j), startRow = ih_row, startCol = 3)
+    writeFormula(wb, IH, sprintf("'Facility Data'!C%d", fd_row_j), startRow = ih_row, startCol = 4)
+    writeFormula(wb, IH, sprintf("'Distance Matrix (Haversine)'!%s%d", dm_col_j, dm_row_i),
+      startRow = ih_row, startCol = 5)
+    addStyle(wb, IH, sty_body, rows = ih_row, cols = 1:4, gridExpand = TRUE)
+    addStyle(wb, IH, sty_num,  rows = ih_row, cols = 5)
+    ih_row <- ih_row + 1
+  }
+}
+
+setColWidths(wb, IH, cols = c(1, 3), widths = 38)
+setColWidths(wb, IH, cols = c(2, 4), widths = 20)
+setColWidths(wb, IH, cols = 5, widths = 16)
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 9: Investment Priorities  (counts → Executive Summary)
+# ═════════════════════════════════════════════════════════════════
+IP <- "Investment Priorities"
+addWorksheet(wb, IP, gridLines = FALSE, tabColour = "#C0392B")
+write_title(wb, IP, "Investment Priority Matrix",
+  "Formula-linked: facility counts reference Executive Summary tier/consolidation counts", 4)
+write_headers(wb, IP,
+  c("Priority", "Recommended Action", "Facilities Affected", "Rationale"))
+
+ip_data <- data.frame(
+  priority = c("IMMEDIATE", "HIGH", "MEDIUM", "ONGOING"),
+  action = c(
+    "Upgrade Tier 1 facilities to BEmONC capability; equip with essential surgical capacity; establish dedicated emergency transport",
+    "Establish ambulance/transport for Tier 2 facilities; invest in maternity waiting homes; strengthen referral protocols and communication",
+    "Optimize referral protocols for Tier 3 facilities; implement standardized communication and patient transfer procedures",
+    "Evaluate proximate pairs for shared staffing, coordinated schedules, consolidated supply chains"
+  ),
+  rationale = c(
+    "No functional referral pathway exists for emergency MNH cases",
+    "Referral possible but logistically challenging without dedicated transport",
+    "Referral pathways exist but can be strengthened for better outcomes",
+    "Opportunity to reduce costs and optimize resource allocation"
+  ), stringsAsFactors = FALSE
+)
+
+# Facilities Affected links to Executive Summary: Tier 1 (row 21), Tier 2 (22), Tier 3 (23), Consolidation (27)
+ip_es_rows <- c(21, 22, 23, 27)
+ip_styles <- list(sty_t1, sty_t2, sty_t3, sty_t4)
+for (i in 1:4) {
+  r <- 4 + i
+  writeData(wb, IP, ip_data$priority[i],  startRow = r, startCol = 1)
+  writeData(wb, IP, ip_data$action[i],    startRow = r, startCol = 2)
+  writeFormula(wb, IP, sprintf("'Executive Summary'!B%d", ip_es_rows[i]),
+    startRow = r, startCol = 3)
+  writeData(wb, IP, ip_data$rationale[i], startRow = r, startCol = 4)
+  addStyle(wb, IP, ip_styles[[i]], rows = r, cols = 1)
+  addStyle(wb, IP, sty_body, rows = r, cols = c(2, 4), gridExpand = TRUE)
+  addStyle(wb, IP, sty_num,  rows = r, cols = 3)
+}
+
+setColWidths(wb, IP, cols = 1, widths = 16)
+setColWidths(wb, IP, cols = 2, widths = 70)
+setColWidths(wb, IP, cols = 3, widths = 18)
+setColWidths(wb, IP, cols = 4, widths = 60)
+setRowHeights(wb, IP, rows = 5:8, heights = 40)
+
+# ═════════════════════════════════════════════════════════════════
+#  SHEET 10: Methodology
+# ═════════════════════════════════════════════════════════════════
+ME <- "Methodology"
+addWorksheet(wb, ME, gridLines = FALSE, tabColour = "#95A5A6")
+write_title(wb, ME, "Methodology & Data Sources",
+  "Technical notes on the analysis approach and assumptions", 2)
+write_headers(wb, ME, c("Element", "Description"))
+
+meth <- data.frame(
+  Element = c("Distance Calculation", "Distance Verification",
+    "Formula Linkage (v4)", "Referral Assignment", "Tier 1 Threshold", "Tier 2 Threshold",
+    "Tier 3 Threshold", "Tier 4 Threshold", "Consolidation Threshold",
+    "Coordinate System", "Facility Data Source", "Boundary Data Source",
+    "Cell Styling Note",
+    "Important Caveat"),
+  Description = c(
+    "Great-circle via R sf::st_distance() with s2 spherical geometry enabled (Distance Matrix R sheet)",
+    "Haversine sheet uses Excel formulas: ACOS(MIN(1,SIN*SIN+COS*COS*COS))*6371 referencing Facility Data lat/lon — cross-check against R-computed values",
+    "All analysis sheets derive from Facility Data via Excel formulas (writeFormula). Chain: Facility Data -> Distance Matrix (Haversine) -> Referral Analysis -> Executive Summary -> Investment Priorities. Regional Summary and Consolidation Analysis also formula-linked to Facility Data and Distance Matrix.",
+    "Each Health Center assigned to nearest hospital via MIN/INDEX/MATCH formulas on Distance Matrix hospital columns",
+    "> 200 km from nearest hospital; facility effectively operates independently",
+    "50-200 km; referral possible but logistically challenging",
+    "20-50 km; existing referral pathways can be optimized",
+    "< 20 km; potential consolidation or resource sharing",
+    "< 20 km between any two facilities regardless of type",
+    "WGS84 (EPSG:4326) standard GPS coordinate reference system",
+    "Beginnings Fund facility dataset (25 facilities with GPS coordinates)",
+    "Ethiopia COD-AB via Humanitarian Data Exchange (HDX)",
+    "Tier color styling is applied at generation time based on R-computed values; if Facility Data coordinates change, formula values update automatically but cell colors remain as originally styled",
+    "All distances are straight-line minimums; road distances and terrain factors will increase actual referral distances significantly"
+  ), stringsAsFactors = FALSE
+)
+
+for (i in seq_len(nrow(meth))) {
+  r <- 4 + i
+  writeData(wb, ME, meth$Element[i],     startRow = r, startCol = 1)
+  writeData(wb, ME, meth$Description[i], startRow = r, startCol = 2)
+  addStyle(wb, ME, createStyle(fontSize = 10, textDecoration = "bold",
+    halign = "left", valign = "center"), rows = r, cols = 1)
+  addStyle(wb, ME, sty_body, rows = r, cols = 2)
+}
+
+setColWidths(wb, ME, cols = 1, widths = 26)
+setColWidths(wb, ME, cols = 2, widths = 100)
+setRowHeights(wb, ME, rows = 5:(4 + nrow(meth)), heights = 30)
+
+# ═════════════════════════════════════════════════════════════════
+#  SAVE v4
+# ═════════════════════════════════════════════════════════════════
+xlsx_path <- file.path(getwd(), "Ethiopia MNH Referral Network Analysis v4.xlsx")
+saveWorkbook(wb, xlsx_path, overwrite = TRUE)
+```
+
+## Project Sites Overview
+
+![Beginnings Fund Ethiopia MNH project facility locations](assets/et-project-sites.jpeg){width="100%"}
+
+## Facility Overview Map
+
+All `r n_total` health facilities across Ethiopia — `r n_gh` General Hospitals, `r n_ph` Primary Hospitals, and `r n_hc` Health Centers — overlaid on regional boundaries. Click any marker for details.
+
+```{r overview-map}
+#| fig-width: 10
+
+# Color palette for facility types
+pal_type <- colorFactor(
+  palette = c(clr_gh, clr_ph, clr_hc),
+  domain  = c("General Hospital", "Primary Hospital", "Health Center")
+)
+
+# Icon sizes by type
+icon_size <- function(type) {
+  ifelse(type == "General Hospital", 14,
+         ifelse(type == "Primary Hospital", 11, 8))
+}
+
+overview_map <- leaflet(width = "100%") |>
+  addProviderTiles(providers$CartoDB.Positron, group = "Light Basemap") |>
+  addProviderTiles(providers$OpenStreetMap, group = "Street Map") |>
+  addProviderTiles(providers$Esri.WorldImagery, group = "Satellite") |>
+  addPolygons(
+    data = admin1,
+    fillColor = "#69b3a2",
+    fillOpacity = 0.08,
+    color = "#69b3a2",
+    weight = 1.5,
+    opacity = 0.6,
+    label = ~adm1_name,
+    group = "Regional Boundaries"
+  ) |>
+  addCircleMarkers(
+    data = hf_sf,
+    radius = ~icon_size(facility_type),
+    color = ~pal_type(facility_type),
+    fillColor = ~pal_type(facility_type),
+    fillOpacity = 0.85,
+    stroke = TRUE,
+    weight = 2,
+    opacity = 1,
+    popup = ~paste0(
+      "<b>", facility_name, "</b><br>",
+      "<em>", facility_type, "</em><br>",
+      "Region: ", region, "<br>",
+      "Zone: ", zone, "<br>",
+      ifelse(is.na(woreda), "", paste0("Woreda: ", woreda, "<br>")),
+      "Coordinates: ", round(latitude, 4), ", ", round(longitude, 4)
+    ),
+    group = ~as.character(facility_type)
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors   = c(clr_gh, clr_ph, clr_hc),
+    labels   = c("General Hospital", "Primary Hospital", "Health Center"),
+    title    = "Facility Type",
+    opacity  = 0.85
+  ) |>
+  addLayersControl(
+    baseGroups    = c("Light Basemap", "Street Map", "Satellite"),
+    overlayGroups = c("Regional Boundaries", "General Hospital", "Primary Hospital", "Health Center"),
+    options       = layersControlOptions(collapsed = FALSE)
+  )
+
+overview_map
+```
+
+## Hub-and-Spoke Referral Network
+
+Each Health Center is connected to its nearest referral hospital. Lines are color-coded by distance: **green** (\<20 km), **yellow** (20–50 km), **orange** (50–200 km), **red** (\>200 km). Click any line for details.
+
+```{r hub-spoke-map}
+#| fig-width: 10
+
+hub_spoke <- leaflet(width = "100%") |>
+  addProviderTiles(providers$CartoDB.Positron, group = "Light Basemap") |>
+  addProviderTiles(providers$OpenStreetMap, group = "Street Map") |>
+  addPolygons(
+    data = admin1,
+    fillColor = "#f0f0f0",
+    fillOpacity = 0.3,
+    color = "#999",
+    weight = 1,
+    label = ~adm1_name,
+    group = "Regional Boundaries"
+  )
+
+for (i in seq_len(nrow(referral_links))) {
+  row <- referral_links[i, ]
+
+  line_color <- case_when(
+    row$distance_km > 200 ~ clr_tier1,
+    row$distance_km > 50  ~ clr_tier2,
+    row$distance_km > 20  ~ clr_tier3,
+    TRUE                  ~ clr_tier4
+  )
+
+  tier_group <- case_when(
+    row$distance_km > 200 ~ "> 200 km (Critical)",
+    row$distance_km > 50  ~ "50-200 km (Priority)",
+    row$distance_km > 20  ~ "20-50 km (Standard)",
+    TRUE                  ~ "< 20 km (Proximate)"
+  )
+
+  hub_spoke <- hub_spoke |>
+    addPolylines(
+      lng = c(row$longitude, row$nearest_hosp_lon),
+      lat = c(row$latitude, row$nearest_hosp_lat),
+      color = line_color,
+      weight = 3,
+      opacity = 0.7,
+      popup = paste0(
+        "<b>Referral Link</b><br>",
+        row$facility_name, " \u2192 ", row$nearest_hosp_name, "<br>",
+        "<b>Distance: ", row$distance_km, " km</b><br>",
+        "Classification: ", row$tier
+      ),
+      group = tier_group
+    )
+}
+
+hub_spoke <- hub_spoke |>
+  addCircleMarkers(
+    data = hf_sf |> filter(facility_type != "Health Center"),
+    radius = 12,
+    color = ~pal_type(facility_type),
+    fillColor = ~pal_type(facility_type),
+    fillOpacity = 0.9,
+    stroke = TRUE,
+    weight = 3,
+    opacity = 1,
+    popup = ~paste0(
+      "<b>", facility_name, "</b> (HUB)<br>",
+      "<em>", facility_type, "</em><br>",
+      "Region: ", region
+    ),
+    group = "Hospitals (Hubs)"
+  ) |>
+  addCircleMarkers(
+    data = hf_sf |> filter(facility_type == "Health Center"),
+    radius = 6,
+    color = clr_hc,
+    fillColor = clr_hc,
+    fillOpacity = 0.8,
+    stroke = TRUE,
+    weight = 2,
+    popup = ~paste0(
+      "<b>", facility_name, "</b> (SPOKE)<br>",
+      "Health Center<br>",
+      "Region: ", region
+    ),
+    group = "Health Centers (Spokes)"
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors   = c(clr_gh, clr_ph, clr_hc, clr_tier4, clr_tier3, clr_tier2, clr_tier1),
+    labels   = c("General Hospital", "Primary Hospital", "Health Center",
+                 "< 20 km", "20-50 km", "50-200 km", "> 200 km"),
+    title    = "Facility Type / Distance",
+    opacity  = 0.85
+  ) |>
+  addLayersControl(
+    baseGroups    = c("Light Basemap", "Street Map"),
+    overlayGroups = c("Regional Boundaries",
+                      "Hospitals (Hubs)", "Health Centers (Spokes)",
+                      "< 20 km (Proximate)", "20-50 km (Standard)",
+                      "50-200 km (Priority)", "> 200 km (Critical)"),
+    options       = layersControlOptions(collapsed = FALSE)
+  )
+
+hub_spoke
+```
+
+## Tier Classification Map
+
+Health Centers colored by tier: distance to nearest referral hospital. Hospitals shown in black outline.
+
+```{r tier-map}
+#| fig-width: 10
+
+pal_tier <- colorFactor(
+  palette = c(clr_tier1, clr_tier2, clr_tier3, clr_tier4),
+  domain  = c("Tier 1 - Critical", "Tier 2 - Priority", "Tier 3 - Standard", "Tier 4 - Proximate")
+)
+
+tier_map <- leaflet(width = "100%") |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  addPolygons(
+    data = admin1,
+    fillColor = "#f0f0f0",
+    fillOpacity = 0.2,
+    color = "#999",
+    weight = 1,
+    label = ~adm1_name
+  ) |>
+  addCircleMarkers(
+    data = hf_sf |> filter(facility_type != "Health Center"),
+    radius = 12,
+    color = "black",
+    fillColor = ~pal_type(facility_type),
+    fillOpacity = 0.9,
+    stroke = TRUE,
+    weight = 2,
+    popup = ~paste0("<b>", facility_name, "</b><br>", facility_type, "<br>Region: ", region),
+    label = ~facility_name
+  )
+
+referral_sf <- st_as_sf(referral_links, coords = c("longitude", "latitude"), crs = 4326)
+
+tier_map <- tier_map |>
+  addCircleMarkers(
+    data = referral_sf,
+    radius = 8,
+    color = "black",
+    fillColor = ~pal_tier(tier),
+    fillOpacity = 0.85,
+    stroke = TRUE,
+    weight = 1.5,
+    popup = ~paste0(
+      "<b>", facility_name, "</b><br>",
+      "Health Center<br>",
+      "Nearest Hospital: ", nearest_hosp_name, "<br>",
+      "Distance: ", distance_km, " km<br>",
+      "<b>", tier, "</b>"
+    ),
+    label = ~paste0(facility_name, " (", distance_km, " km)")
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors   = c(clr_tier1, clr_tier2, clr_tier3, clr_tier4, "black"),
+    labels   = c("Tier 1: >200 km (Critical)", "Tier 2: 50-200 km (Priority)",
+                 "Tier 3: 20-50 km (Standard)", "Tier 4: <20 km (Proximate)",
+                 "Hospital (Hub)"),
+    title    = "Tier Classification",
+    opacity  = 0.85
+  )
+
+tier_map
+```
